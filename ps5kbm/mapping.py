@@ -241,28 +241,73 @@ class InputMapper:
         self._sequence = None
         self._sequence_buttons: set[str] = set()
         # 每个模式一套已解析的映射
-        self._modes: dict[str, dict] = {}
-        for name, mode in config.modes.items():
-            self._modes[name] = {
-                "keyboard_buttons": self._parse_binding_map(mode.keyboard_buttons),
-                "mouse_buttons": self._parse_binding_map(mode.mouse_buttons),
-                "keyboard_sticks": {
-                    direction: {str(key).lower() for key in keys}
-                    for direction, keys in mode.keyboard_sticks.items()
-                },
-            }
-        if not self._modes:
-            self._modes["default"] = {
-                "keyboard_buttons": {},
-                "mouse_buttons": {},
-                "keyboard_sticks": {},
-            }
+        self._modes = self._parse_modes(config)
         start_mode = (
             config.current_mode
             if config.current_mode in self._modes
             else "default"
         )
         self._apply_mode(start_mode)
+
+    @staticmethod
+    def _parse_modes(config: AppConfig) -> dict[str, dict]:
+        """把配置里每个模式的绑定解析成运行时用的只读表。
+
+        配置对象之后怎么改都不会影响已解析的这份（值都是新对象），tick 线程因此
+        不需要读配置里的按键表，也就不需要跟界面侧的编辑抢同一份可变数据。
+        """
+        modes: dict[str, dict] = {}
+        for name, mode in config.modes.items():
+            modes[name] = {
+                "keyboard_buttons": InputMapper._parse_binding_map(mode.keyboard_buttons),
+                "mouse_buttons": InputMapper._parse_binding_map(mode.mouse_buttons),
+                "keyboard_sticks": {
+                    direction: {str(key).lower() for key in keys}
+                    for direction, keys in mode.keyboard_sticks.items()
+                },
+            }
+        if not modes:
+            modes["default"] = {
+                "keyboard_buttons": {},
+                "mouse_buttons": {},
+                "keyboard_sticks": {},
+            }
+        return modes
+
+    def reload(self, config: AppConfig) -> None:
+        """配置里的映射变了：换掉「已解析映射表」，其余运行状态原样保留。
+
+        为什么需要它：改一条键只需要换一份只读映射表（微秒级）。以前的调用方走的是
+        「把键盘钩子 / Raw Input 窗口 / 全局热键整套拆了重装」，捕获中等于输入断一拍、
+        光标被松开、PS5 侧按键全松一次——而这三件事跟「换一张映射表」毫无关系。
+
+        刻意不碰的东西：
+
+        - `_pressed`（已经发给主机的按钮集合）：清了就不知道该补发哪些 release，
+          主机侧会卡键；清空 `_keys` 之后下一帧 tick 会自然把它们全释放掉；
+        - 钩子 / Raw Input 窗口 / 捕获状态：这些跟映射表无关；
+        - 鼠标累积量与摇杆输出：改一条键不该让视角抖一下。
+
+        调用完仍由上层决定要不要重建规则引擎（模式集合变了才需要）。
+        """
+        with self._lock:
+            self._config = config
+            self._modes = self._parse_modes(config)
+            if self._current_mode not in self._modes:
+                # 当前模式被删掉了 / 换了预设：落回配置里的模式，再不行回默认
+                fallback = (
+                    config.current_mode
+                    if config.current_mode in self._modes
+                    else "default"
+                )
+                self._current_mode = (
+                    fallback if fallback in self._modes else next(iter(self._modes))
+                )
+            self._keys.clear()
+            self._mouse_buttons.clear()
+            self._sequence = None
+            self._sequence_buttons.clear()
+            self._apply_mode(self._current_mode)
 
     def _apply_mode(self, name: str) -> None:
         data = self._modes[name]
@@ -273,8 +318,16 @@ class InputMapper:
 
     @property
     def mode(self) -> str:
-        with self._lock:
-            return self._current_mode
+        """当前模式名。**故意不拿锁**：跨线程只读一个普通属性。
+
+        为什么：250Hz 的 tick 线程在 `tick()` 里持有这把锁，Python 的 GC 可能在它
+        持锁期间跑析构（字体对象析构会调 Tcl）。界面线程正处在 Tk 回调里（握着 Tk
+        的互斥量）来读这个属性，如果这里也要锁，就变成「界面等锁、tick 等 Tk」的
+        互等 → 界面卡死。实测见 ui-stall.log / docs/plans/2026-12-02-界面卡死排查.md。
+        CPython 的属性能原子读到旧值或新值（不会读到半个字符串），读旧一拍对
+        「当前是什么模式」这种判断完全可接受；真正的状态变更仍走 `set_mode()`。
+        """
+        return self._current_mode
 
     @property
     def mode_names(self) -> list[str]:

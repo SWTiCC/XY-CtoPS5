@@ -219,16 +219,32 @@ class RuleEngine:
             if compiled.leave is not None:
                 compiled.leave.reset()
 
-    def notify_manual_switch(self, now: float, facts) -> None:
-        """玩家自己切了模式：不再自动退出，并把当前正成立的规则压到它冷掉为止。"""
+    def notify_manual_switch(self, now: float, facts, current: str = "") -> None:
+        """玩家自己切了模式（``current`` = 切到哪个模式）。
+
+        两种手动切换要区别对待：
+
+        - **切走**（切到别的模式）：把正成立的规则压住，直到它冷掉一次，
+          免得刚切完就被自动切回去；
+        - **切进**某条规则管的模式：这条规则继续接手（自动退出照常生效），
+          不然手动切进「驾驶」之后就再也不会自动回「默认」了。
+
+        注意：这里**不重置锁存**——锁存是条件自己的状态，手动切换只是暂时压住规则；
+        等条件真的变假一次（例如下车、右侧扳机变空），锁存自然释放，规则重新可用。
+        """
         self._armed = None
         self._held_off.clear()
         for compiled in self._compiled:
             compiled.enter_since = None
             compiled.leave_since = None
             compiled.active = compiled.enter.evaluate(facts, now)
-            if compiled.active:
-                self._held_off.add(compiled.rule.id)
+            if not compiled.active:
+                continue
+            if current and compiled.rule.target == current:
+                # 手动切进的正是它管的模式：把管理权交回给这条规则
+                self._armed = compiled.rule.id
+                continue
+            self._held_off.add(compiled.rule.id)
 
     def update(self, now: float, current: str, facts, modes) -> RuleDecision | None:
         """判一次；要切模式时返回决定，否则 None。"""

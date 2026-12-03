@@ -665,6 +665,74 @@ class ManualSwitchTests(unittest.TestCase):
         self.assertEqual(decision.mode, "driving")
 
 
+    # ---- 配合锁存规则：手动切换与「压制 / 接手」的关系 ----
+
+    def _gta6_engine(self):
+        raw = config_module.load_builtin_preset("gta6")
+        rule = re_.parse_rules(raw.get("rules"))[0]
+        return re_.RuleEngine([rule]), mode_signals.SignalWatcher()
+
+    def test_manual_into_managed_mode_keeps_auto_exit(self):
+        """手动切进「驾驶」：规则继续接手，下车条件成立时仍然要自动回默认。"""
+        engine, watcher = self._gta6_engine()
+        unit = mode_signals_block(0x21, 0xFF, 0x03)
+        watcher.feed_trigger_effect(unit, unit)
+        decision = None
+        now = 0.0
+        while decision is None and now < 3.0:
+            now = round(now + 0.1, 3)
+            decision = engine.update(now, "default", watcher, self.MODES)
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.mode, "driving")
+
+        engine.notify_manual_switch(round(now + 0.1, 3), watcher, "driving")
+        watcher.note_button("TRIANGLE", round(now + 0.2, 3))
+        off = mode_signals_block(0x05)
+        watcher.feed_trigger_effect(off, off)
+        leaving = None
+        tick_at = round(now + 0.2, 3)
+        while leaving is None and tick_at < now + 4.0:
+            tick_at = round(tick_at + 0.1, 3)
+            leaving = engine.update(tick_at, "driving", watcher, self.MODES)
+        self.assertIsNotNone(leaving, "手动切进驾驶后，自动退出仍然要生效")
+        self.assertTrue(leaving.leaving)
+
+    def test_manual_away_keeps_latch_then_recovers_after_cooling(self):
+        """手动切回默认：锁存不释放（规则一直被压着），下车冷掉一次后恢复。"""
+        engine, watcher = self._gta6_engine()
+        unit = mode_signals_block(0x21, 0xFF, 0x03)
+        watcher.feed_trigger_effect(unit, unit)
+        decision = None
+        now = 0.0
+        while decision is None and now < 3.0:
+            now = round(now + 0.1, 3)
+            decision = engine.update(now, "default", watcher, self.MODES)
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.mode, "driving")
+
+        engine.notify_manual_switch(round(now + 0.1, 3), watcher, "default")
+        for step in range(15):
+            self.assertIsNone(
+                engine.update(round(now + 0.2 + step * 0.1, 3), "default", watcher, self.MODES)
+            )
+        self.assertTrue(engine.status()[0].blocked, "锁存没释放，规则应保持被压住")
+
+        watcher.note_button("TRIANGLE", round(now + 2.0, 3))
+        off = mode_signals_block(0x05)
+        watcher.feed_trigger_effect(off, off)
+        engine.update(round(now + 2.1, 3), "default", watcher, self.MODES)
+        self.assertFalse(engine.status()[0].blocked, "下车冷掉一次后规则应恢复可用")
+
+        watcher.feed_trigger_effect(unit, unit)
+        decision = None
+        tick_at = round(now + 2.2, 3)
+        while decision is None and tick_at < now + 6.0:
+            tick_at = round(tick_at + 0.1, 3)
+            decision = engine.update(tick_at, "default", watcher, self.MODES)
+        self.assertIsNotNone(decision, "恢复后再次上车应该还能自动切")
+        self.assertEqual(decision.mode, "driving")
+
+
 class ButtonTableTests(unittest.TestCase):
     def test_button_names_match_mapping(self):
         """按钮叶子能选的名字必须和映射层支持的一致，否则选了也发不出去。"""
@@ -686,7 +754,9 @@ class Gta6RulesetTests(unittest.TestCase):
     MODES = {"default", "driving"}
 
     def setUp(self) -> None:
-        raw = config_module.load_preset("gta6")
+        # 只读内置预设：用户目录里的同名预设会覆盖内置版，
+        # 拿它做基准会让测试随本机数据红绿不定（2026-12-02 实际发生过）。
+        raw = config_module.load_builtin_preset("gta6")
         rules = re_.parse_rules(raw.get("rules"))
         self.assertEqual(len(rules), 1, "gta6 预设里应该正好一条自动切换规则")
         self.rule = rules[0]

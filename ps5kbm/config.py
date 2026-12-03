@@ -296,6 +296,21 @@ def load_preset(name: str) -> dict:
     raise FileNotFoundError(f"预设 {name} 不存在，可用预设：{', '.join(available)}")
 
 
+def load_builtin_preset(name: str) -> dict:
+    """只读**打包内置**的预设，不看用户目录。
+
+    为什么要这个：用户目录里的同名预设会覆盖内置版（重新打包不丢用户数据），
+    于是「内置 gta6 到底长什么样」和「本机现在用的 gta6」可能是两份东西。
+    单测要用内置版（它跟着仓库走），否则用户的本地改动会让测试红/绿不定。
+    """
+    if not name:
+        return {}
+    path = os.path.join(PRESETS_DIR, f"{name}.json")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"内置预设 {name} 不存在：{path}")
+    return _read_json(path)
+
+
 def preset_to_dict(name: str, cfg: AppConfig) -> dict:
     """只保留预设相关字段，用于把当前配置回写成预设文件。"""
     default_mode = cfg.modes.get("default") or ModeConfig()

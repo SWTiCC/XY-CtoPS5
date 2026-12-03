@@ -220,6 +220,10 @@ class FakeMapper:
     def set_left_value(self, value) -> None:
         self.left_value = value
 
+    def reload(self, config) -> None:
+        """改配置只换映射表（真实现见 ps5kbm/mapping.py）。"""
+        self.events.append("mapper.reload")
+
 
 def _make_app(mode: str):
     """造一个只有「玩法隔离」所需属性的 Ps5KbmApp（不建 Tk、不碰硬件）。"""
@@ -429,14 +433,17 @@ class ModeIsolationTests(unittest.TestCase):
         self.assertEqual(app._capture_button.text, "开始捕获")
         self.assertEqual(app._input_state_label.text, "输入：未捕获")
 
-    def test_rebuild_mapper_keeps_controller_mode_clean(self):
+    def test_reload_mappings_keeps_controller_mode_clean(self):
         app = self._app("controller")
         app._sync_input_lifecycle()
         old_mapper = app._mapper
-        app._rebuild_mapper()
+        app._reload_mappings(modes_changed=True)
 
-        self.assertIsNot(app._mapper, old_mapper)
-        self.assertIsNone(app._source)  # 手柄玩法下不能顺手把键鼠对象建出来
+        # 改配置不再换 mapper 对象（只换里面的映射表），更不能在
+        # 手柄玩法下顺手把键鼠对象建出来
+        self.assertIs(app._mapper, old_mapper)
+        self.assertIn("mapper.reload", app._events)
+        self.assertIsNone(app._source)
 
     def test_pump_loop_stops_in_controller_mode(self):
         app = self._app("controller")

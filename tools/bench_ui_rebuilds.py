@@ -35,6 +35,25 @@ def timed(label: str, func) -> None:
     print(f"{label:<28} 中位数 {statistics.median(samples):7.1f} ms")
 
 
+def timed_mode_switch(label: str) -> None:
+    """切模式时的映射列表刷新：每轮换一个模式，键位集合每次都变。
+
+    这一项必须单独量：同一个模式连刷会走「只改文字」的路径，量不出跨模式的开销。
+    """
+    modes = list(app._config.modes)
+    samples: list[float] = []
+    for index in range(ROUNDS * 2):
+        app._edit_mode = modes[index % len(modes)]
+        start = time.perf_counter()
+        mapping_ui.refresh_mapping_list(app)
+        try:
+            root.update_idletasks()
+        except Exception:  # noqa: BLE001
+            pass
+        samples.append((time.perf_counter() - start) * 1000)
+    print(f"{label:<28} 中位数 {statistics.median(samples):7.1f} ms")
+
+
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:  # noqa: BLE001
@@ -46,7 +65,12 @@ app = Ps5KbmApp(root)
 root.update()
 
 timed("连接页 render", lambda: connect_ui.render(app))
-timed("映射列表重建", lambda: mapping_ui.refresh_mapping_list(app))
+timed("映射列表刷新（同键集）", lambda: mapping_ui.refresh_mapping_list(app))
+timed_mode_switch("映射列表刷新（跨模式）")
+timed(
+    "切模式事件（徽标+日志）",
+    lambda: app._apply_mode_event(app._config.current_mode, "bench 切模式"),
+)
 timed("摇杆方向键重建", lambda: mapping_ui.refresh_stick_keys(app))
 timed("自动切换那一行", lambda: mapping_ui.refresh_rules_row(app))
 timed("模式下拉刷新", lambda: mapping_ui.refresh_mode_ui(app))
@@ -58,4 +82,7 @@ app.open_rules_editor()
 root.update()
 timed("规则面板整页重画", lambda: rules_ui.refresh_rules_page(app))
 
+# 收尾前先停心跳与看门狗：销毁几百个控件要好几秒，不停会在 ui-stall.log 里
+# 写出「界面无响应」的假现场，干扰真机排查
+app._stop_ui_heartbeat()
 root.destroy()

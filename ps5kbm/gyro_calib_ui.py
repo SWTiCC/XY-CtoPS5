@@ -14,6 +14,7 @@ import customtkinter as ctk
 
 from . import gyro as gyro_mod
 from . import theme as T
+from .ui_widgets import font
 
 # 采样参数：3 秒、20Hz；抖动超过这个值（rad/s）就判失败，提示放稳重来
 SAMPLE_SECONDS = 3.0
@@ -64,12 +65,12 @@ class GyroCalibDialog(ctk.CTkToplevel):
         wrap.pack(fill="both", expand=True, padx=T.S6, pady=T.S6)
 
         ctk.CTkLabel(
-            wrap, text="陀螺仪校准", font=ctk.CTkFont(size=20, weight="bold"), text_color=T.TEXT
+            wrap, text="陀螺仪校准", font=font(20, bold=True), text_color=T.TEXT
         ).pack(anchor="w")
         ctk.CTkLabel(
             wrap,
             text="把手柄平放在桌面（或拿稳），灯条朝向自己。\n点「开始校准」后保持静止 3 秒。",
-            font=ctk.CTkFont(size=T.SM),
+            font=font(T.SM),
             text_color=T.TEXT_DIM,
             justify="left",
             anchor="w",
@@ -78,7 +79,7 @@ class GyroCalibDialog(ctk.CTkToplevel):
         self._status = ctk.CTkLabel(
             wrap,
             text="准备就绪",
-            font=ctk.CTkFont(size=18, weight="bold"),
+            font=font(18, bold=True),
             text_color=T.TEXT,
             anchor="center",
         )
@@ -97,7 +98,7 @@ class GyroCalibDialog(ctk.CTkToplevel):
         self._detail = ctk.CTkLabel(
             wrap,
             text="",
-            font=ctk.CTkFont(size=T.SM),
+            font=font(T.SM),
             text_color=T.TEXT_FAINT,
             anchor="w",
             justify="left",
@@ -107,7 +108,7 @@ class GyroCalibDialog(ctk.CTkToplevel):
         self._result = ctk.CTkLabel(
             wrap,
             text="",
-            font=ctk.CTkFont(size=T.XS, family=T.FONT_MONO),
+            font=font(T.XS, mono=True),
             text_color=T.TEXT_FAINT,
             anchor="w",
             justify="left",
@@ -126,7 +127,7 @@ class GyroCalibDialog(ctk.CTkToplevel):
             fg_color=T.SURFACE_HOVER,
             hover_color=T.BORDER,
             text_color=T.TEXT,
-            font=ctk.CTkFont(size=T.SM),
+            font=font(T.SM),
         )
         self._cancel_button.pack(side="right")
         self._action_button = ctk.CTkButton(
@@ -139,7 +140,7 @@ class GyroCalibDialog(ctk.CTkToplevel):
             fg_color=T.ACCENT,
             hover_color=T.ACCENT_HOVER,
             text_color="#FFFFFF",
-            font=ctk.CTkFont(size=T.SM, weight="bold"),
+            font=font(T.SM, bold=True),
         )
         self._action_button.pack(side="right", padx=T.S2)
 

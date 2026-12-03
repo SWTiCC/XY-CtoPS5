@@ -117,6 +117,20 @@ def build_mapping_page(app, parent) -> ctk.CTkFrame:
         height=30,
     )
     app._mode_switch_btn.pack(side="right")
+    # 运行中的模式（只读徽标）：切模式不会动这一页，这里显示输入侧此刻在用的模式；
+    # 点一下才把「编辑模式」切过去（那一下是你主动的，重画才有意义）
+    app._live_mode_label = ctk.CTkLabel(
+        mode_row,
+        text="",
+        height=28,
+        corner_radius=T.R_SM,
+        fg_color=T.SURFACE,
+        text_color=T.TEXT_DIM,
+        font=font(T.XS),
+    )
+    app._live_mode_label.pack(side="right", padx=T.S2)
+    app._live_mode_label.bind("<Button-1>", lambda _event: app.follow_live_mode())
+    refresh_live_mode(app)
 
     # 第三行：自动切换（规则跟当前预设绑在一起，一个游戏一套）
     auto_row = ctk.CTkFrame(inner, fg_color="transparent")
@@ -204,67 +218,102 @@ def build_mapping_page(app, parent) -> ctk.CTkFrame:
     return page
 
 
-def refresh_mapping_list(app) -> None:
-    """刷新映射列表。
+# 复用池上限：模式反复增删时池子里会攒下已经用不到的行，超过就整块重来一次
+_MAPPING_POOL_MAX = 200
 
-    键位没变时**原地改文字**，不重建控件：每条映射 6 个 CTk 控件，一轮重建 40 条
-    要 770ms（都跑在界面线程，等于切模式时卡一下）；原地 configure 只要几毫秒。
-    键位集合变了（加/删/改键）才整块重建。
+
+def refresh_mapping_list(app) -> None:
+    """刷新映射列表：按「键位」复用行，切模式不再重建整张表。
+
+    为什么必须复用：每条映射 6 个 CTk 控件，整块重建 22 条要 780ms，而且**页面
+    隐藏时一样慢**（控件建了又销毁，看不看得见都得付这笔钱）。切模式只是换一套
+    键位，同一个键位的行连键名 chip 都不变，留着只改动作文字即可；剩下的开销只有
+    重新排版，实测 10ms 上下。
     """
     rows = app._binding_rows()
     if getattr(app, "_mapping_count_label", None) is not None:
         app._mapping_count_label.configure(text=f"共 {len(rows)} 条")
-    if _refresh_rows_in_place(app, rows):
+    _sync_mapping_rows(app, rows)
+
+
+def _sync_mapping_rows(app, rows) -> None:
+    """把列表同步成 ``rows``：缺的行补建，多的行收起来（不销毁，留给切回来时用）。"""
+    pool: dict[str, _MappingRowView] = getattr(app, "_mapping_pool", None) or {}
+    app._mapping_pool = pool
+    if len(pool) > _MAPPING_POOL_MAX:
+        _drop_mapping_rows(app)
+        pool = app._mapping_pool = {}
+
+    if not rows:
+        for view in pool.values():
+            view.frame.pack_forget()
+        app._mapping_order = []
+        _empty_hint(app).pack(fill="x", padx=T.S2, pady=T.S2)
         return
+    _empty_hint(app).pack_forget()
+
+    order = [source for source, _value in rows]
+    wanted = set(order)
     with bulk_build(app.root):
-        for child in app._mapping_list.winfo_children():
-            child.destroy()
-        app._mapping_views = {}
-        if not rows:
-            empty = ctk.CTkFrame(app._mapping_list, fg_color=T.SURFACE, corner_radius=T.R_MD)
-            empty.pack(fill="x", padx=T.S2, pady=T.S2)
-            ctk.CTkLabel(
-                empty,
-                text="还没有映射，点下面的「添加映射」开始",
-                font=font(T.SM),
-                text_color=T.TEXT_FAINT,
-            ).pack(padx=T.S4, pady=T.S4)
-            return
         for source, value in rows:
-            _mapping_row(app, source, value)
-
-
-def _refresh_rows_in_place(app, rows) -> bool:
-    """键位集合没变就只改动作文字 / 键名 chip 颜色；变了返回 False 交给整块重建。"""
-    views: dict = getattr(app, "_mapping_views", {})
-    if not views or list(views) != [source for source, _value in rows]:
-        return False
-    for source, value in rows:
-        view = views[source]
-        try:
+            view = pool.get(source)
+            if view is None:
+                view = _build_mapping_row(app, source)
+                pool[source] = view
             view.action.configure(text=describe_action(value))
-            view.chip.configure(
-                fg_color=T.ACCENT_SOFT if source.startswith("mouse_") else T.SURFACE_HOVER
-            )
-        except Exception:  # noqa: BLE001 - 控件被销毁过就退化成整块重建
-            return False
-    return True
+        for source, view in pool.items():
+            if source not in wanted:
+                view.frame.pack_forget()
+        if order != getattr(app, "_mapping_order", None):
+            # pack 顺序就是显示顺序：新模式里键的集合与顺序都变了，按 rows 重铺一遍。
+            # 顺序没变时不动（同模式下改一条映射不能把用户的滚动位置顶回去）。
+            for source in order:
+                frame = pool[source].frame
+                frame.pack_forget()
+                frame.pack(fill="x", padx=T.S2, pady=2)
+            app._mapping_order = order
+
+
+def _empty_hint(app) -> ctk.CTkFrame:
+    """列表为空时的提示（建一次，靠 pack / pack_forget 显隐）。"""
+    hint = getattr(app, "_mapping_empty_hint", None)
+    if hint is None:
+        hint = ctk.CTkFrame(app._mapping_list, fg_color=T.SURFACE, corner_radius=T.R_MD)
+        ctk.CTkLabel(
+            hint,
+            text="还没有映射，点下面的「添加映射」开始",
+            font=font(T.SM),
+            text_color=T.TEXT_FAINT,
+        ).pack(padx=T.S4, pady=T.S4)
+        app._mapping_empty_hint = hint
+    return hint
+
+
+def _drop_mapping_rows(app) -> None:
+    """销毁池子里所有行（池子超限时用）。"""
+    for view in getattr(app, "_mapping_pool", {}).values():
+        try:
+            view.frame.destroy()
+        except Exception:  # noqa: BLE001 - 控件已经销毁过就跳过
+            pass
+    app._mapping_pool = {}
+    app._mapping_order = []
 
 
 class _MappingRowView:
-    """一行映射里会被刷新的控件（键位不变时只改这些）。"""
+    """池子里的一行映射：整行 frame + 会被刷新的动作文字。"""
 
-    __slots__ = ("chip", "action")
+    __slots__ = ("frame", "chip", "action")
 
-    def __init__(self, chip, action) -> None:
+    def __init__(self, frame, chip, action) -> None:
+        self.frame = frame
         self.chip = chip
         self.action = action
 
 
-def _mapping_row(app, source: str, value) -> None:
-    """一条映射：键名 chip + 动作描述 + 改键 / 编辑 / 删除。"""
+def _build_mapping_row(app, source: str) -> _MappingRowView:
+    """建一条映射的行控件（不 pack，由 _sync_mapping_rows 决定显隐与顺序）。"""
     row = ctk.CTkFrame(app._mapping_list, fg_color=T.SURFACE, corner_radius=T.R_MD)
-    row.pack(fill="x", padx=T.S2, pady=2)
 
     is_mouse = source.startswith("mouse_")
     chip = ctk.CTkLabel(
@@ -281,7 +330,7 @@ def _mapping_row(app, source: str, value) -> None:
 
     action = ctk.CTkLabel(
         row,
-        text=describe_action(value),
+        text="",
         anchor="w",
         font=font(T.SM),
         text_color=T.TEXT_DIM,
@@ -307,9 +356,7 @@ def _mapping_row(app, source: str, value) -> None:
     secondary_button(row, "改键", lambda: app.rebind_mapping(source), width=52, height=28).pack(
         side="right", padx=(0, T.S2), pady=T.S1
     )
-    if not hasattr(app, "_mapping_views"):
-        app._mapping_views = {}
-    app._mapping_views[source] = _MappingRowView(chip, action)
+    return _MappingRowView(row, chip, action)
 
 
 def refresh_stick_keys(app) -> None:
@@ -329,7 +376,20 @@ def refresh_mode_ui(app) -> None:
         app._mode_switch_btn.configure(
             text=f"切换键 {display_key(app._config.mode_switch)}"
         )
+    refresh_live_mode(app)
     refresh_rules_row(app)
+
+
+def refresh_live_mode(app) -> None:
+    """更新「运行中」徽标。
+
+    只改这一个标签：切模式（手动 / 规则自动）走这里，配置页其余部分一概不动。
+    `InputMapper.mode` 是无锁读，界面线程拿它不会跟 tick 线程抢锁。
+    """
+    label = getattr(app, "_live_mode_label", None)
+    if label is None:
+        return
+    label.configure(text=f"运行中：{app._mode_label(app._mapper.mode)}")
 
 
 def refresh_rules_row(app) -> None:

@@ -46,6 +46,8 @@ video/
 # 运行时诊断日志
 faulthandler.log
 stdout.log
+# 界面卡死时的线程栈（看门狗写的现场）
+ui-stall.log
 
 # 手工改配置前的本地备份
 *.json.bak

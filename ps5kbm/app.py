@@ -40,6 +40,7 @@ from . import (
     rule_editing,
     rule_engine,
     rules_ui,
+    stall_watch,
     trigger_filter,
     ui_pages,
     windows,
@@ -180,11 +181,60 @@ class Ps5KbmApp:
         self._build_ui()
         self._poll_events()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        # 界面卡死看门狗：界面线程超过 3 秒没心跳就把所有线程栈写进 ui-stall.log。
+        # 2026-12-02 一天里三次「未响应」都没有栈，只能在事后猜；这条线让下次卡死留现场。
+        self._stall_watch = stall_watch.UiStallWatchdog(
+            os.path.join(config.PROJECT_ROOT, "ui-stall.log"),
+            state=self._stall_state,
+        )
+        self._stall_watch.start()
+        self._stall_beat_at = time.monotonic()
+        self._stall_beat_job: str | None = None
+        self._ui_heartbeat()
         # 玩法隔离：只把当前玩法那一侧建起来。键鼠玩法不实例化手柄读取线程/触觉端点，
         # 手柄玩法不实例化键鼠监听/钩子/全局热键/Raw Input 窗口。
         self._sync_input_lifecycle()
         # 信号驱动的模式自动切换：常驻一个 100ms 判定（没连会话时它自己空转一次就返回）
         self._auto_job = self.root.after(AUTO_SWITCH_TICK_MS, self._evaluate_auto_switch)
+
+    def _stall_state(self) -> str:
+        """给看门狗线程用的一句话现场（只读普通属性，**绝不碰 Tk**）。"""
+        capturing = self._source is not None and self._source.capturing
+        parts = [
+            "捕获中" if capturing else "未捕获",
+            "已连接" if self._bridge is not None else "未连接",
+            f"玩法={'手柄' if self._controller_mode() else '键鼠'}",
+            f"模式={self._config.current_mode}",
+            f"日志队列={self._log_queue.qsize()}",
+            f"界面队列={self._ui_queue.qsize()}",
+        ]
+        return " · ".join(parts)
+
+    def _ui_heartbeat(self) -> None:
+        """界面线程心跳（250ms）：卡死时看门狗靠它判断，恢复后在这里留一条日志。"""
+        self._stall_beat_job = None
+        if self._closed:
+            return
+        now = time.monotonic()
+        gap = now - self._stall_beat_at
+        self._stall_beat_at = now
+        if gap >= 1.0:
+            logging.getLogger(__name__).warning("界面线程停顿 %.1f 秒（已恢复）", gap)
+        self._stall_watch.beat()
+        self._stall_beat_job = self.root.after(250, self._ui_heartbeat)
+
+    def _stop_ui_heartbeat(self) -> None:
+        job = self._stall_beat_job
+        self._stall_beat_job = None
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:  # noqa: BLE001 - 关窗时 Tk 可能已经销毁
+                pass
+        try:
+            self._stall_watch.stop()
+        except Exception:  # noqa: BLE001 - 退出路径不再抛错
+            pass
 
     def _pump_raw_messages(self) -> None:
         """主线程定时排空 Raw Input 窗口消息（非阻塞）。
@@ -376,8 +426,8 @@ class Ps5KbmApp:
             mouse_buttons=copy.deepcopy(base.mouse_buttons),
         )
         self._edit_mode = name
-        self._refresh_mode_ui()
-        self._rebuild_mapper()
+        self._reload_mappings(modes_changed=True)
+        self._refresh_mode_ui(rules=True)
         self._persist()
         self._append_log(f"已新建模式：{label}")
 
@@ -393,7 +443,7 @@ class Ps5KbmApp:
             )
             return
         mode.label = label
-        self._refresh_mode_ui()
+        self._refresh_mode_ui(rules=True)
         self._persist()
 
     def remove_mode(self) -> None:
@@ -406,9 +456,13 @@ class Ps5KbmApp:
         ):
             return
         del self._config.modes[name]
+        # 删掉的正好是运行中的那个模式：current_mode 别在配置里留个不存在的名字
+        # （下次启动会落回默认，但状态显示与看门狗现场会报一个幽灵模式名）
+        if self._config.current_mode == name:
+            self._config.current_mode = "default"
         self._edit_mode = "default"
-        self._rebuild_mapper()
-        self._refresh_mode_ui()
+        self._reload_mappings(modes_changed=True)
+        self._refresh_mode_ui(rules=True)
         self._persist()
         self._append_log("模式已删除")
 
@@ -436,12 +490,17 @@ class Ps5KbmApp:
 
         KeyCaptureDialog(self.root, on_captured)
 
-    def _refresh_mode_ui(self) -> None:
+    def _refresh_mode_ui(self, *, rules: bool = False) -> None:
+        """同步「模式」相关的界面。
+
+        ``rules``：规则面板要不要一起重画。只有增删 / 改名模式、换预设这类会改变
+        规则显示内容的操作才需要 —— 重画一次规则面板要 500ms（界面线程），而单纯
+        切模式时规则一个字都没变，却被每次切模式顺带重画，是最频繁的浪费。
+        """
         mapping_ui.refresh_mode_ui(self)
         mapping_ui.refresh_mapping_list(self)
         mapping_ui.refresh_stick_keys(self)
-        # 模式增删改名会影响规则的目标/名称显示，编辑面板开着就一起刷新
-        if rules_ui.window_alive(self):
+        if rules and rules_ui.window_alive(self):
             rules_ui.refresh_rules_page(self)
 
     def _on_mode_switch(self) -> None:
@@ -454,8 +513,32 @@ class Ps5KbmApp:
         nxt = names[(index + 1) % len(names)]
         if not self._switch_mode(nxt):
             return
-        # 玩家自己切的：别被规则立刻切回去（正成立的规则要等它冷掉一次）
-        self._rules.notify_manual_switch(time.monotonic(), self._signals)
+        # 玩家自己切的：别被规则立刻切回去（正成立的规则要等它冷掉一次）；
+        # 但如果是切进某条规则管的模式，规则继续接手（自动退出照常生效）
+        self._rules.notify_manual_switch(time.monotonic(), self._signals, nxt)
+
+    def _apply_mode_event(self, name: str, reason: str = "") -> None:
+        """运行时模式变了（手动切换键 / 规则自动切换都走这里）。
+
+        只更新运行时显示，**不动配置页**：切模式是输入侧的事（`InputMapper.set_mode`
+        在锁里换一份已解析好的映射表，实测 0.6µs），而配置页重画是几百毫秒的控件活儿。
+        以前这两件事被这条队列消息串在一起，于是捕捉中按一下换模式键就等于命令配置页
+        重建整张映射表——既不必要，又把界面线程占住（「未响应」的温床）。
+        「编辑哪个模式」现在只由你自己选（`_edit_mode`），页面上的「运行中」徽标
+        显示这边切到了哪儿；想编辑运行中的那个模式就点一下徽标。
+        """
+        label = self._mode_label(name)
+        self._overlay.set_mode_text(label)
+        mapping_ui.refresh_live_mode(self)
+        self._append_log(reason or f"切换到模式：{label}")
+
+    def follow_live_mode(self) -> None:
+        """点「运行中：X」徽标：把编辑模式切到当前运行的那个（用户主动，才重画）。"""
+        live = self._mapper.mode
+        if live == self._edit_mode:
+            return
+        self._edit_mode = live
+        self._refresh_mode_ui()
 
     def _switch_mode(self, name: str, reason: str = "", carry_movement: bool = False) -> bool:
         """切映射模式：模式切换键与信号自动切换都走这里。
@@ -2187,7 +2270,7 @@ class Ps5KbmApp:
 
         def save(value) -> None:
             store[name] = value
-            self._rebuild_mapper()
+            self._reload_mappings()
             self._persist()
             mapping_ui.refresh_mapping_list(self)
 
@@ -2198,7 +2281,7 @@ class Ps5KbmApp:
         mode = self._mode_cfg()
         store = mode.mouse_buttons if category == "mouse" else mode.keyboard_buttons
         store.pop(name, None)
-        self._rebuild_mapper()
+        self._reload_mappings()
         self._persist()
         mapping_ui.refresh_mapping_list(self)
 
@@ -2241,7 +2324,7 @@ class Ps5KbmApp:
                 return
             value = store.pop(name)
             target[new_name] = value
-            self._rebuild_mapper()
+            self._reload_mappings()
             self._persist()
             mapping_ui.refresh_mapping_list(self)
             self._append_log(
@@ -2342,7 +2425,7 @@ class Ps5KbmApp:
                     mode.mouse_buttons[name] = value
                 else:
                     mode.keyboard_buttons[name] = value
-                self._rebuild_mapper()
+                self._reload_mappings()
                 self._persist()
                 mapping_ui.refresh_mapping_list(self)
 
@@ -2358,7 +2441,7 @@ class Ps5KbmApp:
 
     def _save_stick_keys(self, sticks: dict) -> None:
         self._mode_cfg().keyboard_sticks = sticks
-        self._rebuild_mapper()
+        self._reload_mappings()
         self._persist()
         mapping_ui.refresh_stick_keys(self)
         self._append_log("左摇杆方向键已更新")
@@ -2625,9 +2708,7 @@ class Ps5KbmApp:
             else:
                 self._config.preset = ""
                 self._persist()
-                mapping_ui.refresh_mapping_list(self)
-                mapping_ui.refresh_stick_keys(self)
-                mapping_ui.refresh_mode_ui(self)
+                self._refresh_mode_ui()
         else:
             self._refresh_preset_list()
         self._append_log(f"预设已删除：{path}")
@@ -2685,13 +2766,13 @@ class Ps5KbmApp:
         self._edit_rule_id = self._config.rules[0].id if self._config.rules else ""
         self._preset_var.set(preset)
         self._preset_owner = preset
-        self._rebuild_mapper()
+        self._reload_mappings(modes_changed=True)
+        if self._source is not None:
+            # 预设里带着「模式切换键」：换预设后要重新登记，否则按的还是旧键
+            self._source.set_mode_switch(self._config.mode_switch, self._on_mode_switch)
         self._persist()
-        mapping_ui.refresh_mapping_list(self)
-        mapping_ui.refresh_stick_keys(self)
-        mapping_ui.refresh_mode_ui(self)
-        if rules_ui.window_alive(self):
-            rules_ui.refresh_rules_page(self)
+        # 换预设 = 模式集合与规则都换了：界面连同规则面板一起刷新
+        self._refresh_mode_ui(rules=True)
         self._append_log(f"已应用预设：{preset}")
 
     def _persist(self) -> None:
@@ -2719,24 +2800,28 @@ class Ps5KbmApp:
             except (OSError, ValueError) as exc:
                 self._append_log(f"预设保存失败：{exc}")
 
-    def _rebuild_mapper(self) -> None:
-        was_capturing = bool(
-            self._source is not None and self._source.capturing and self._source_ready
-        )
-        # 旧输入对象整套扔掉（钩子 / 热键 / Raw Input 窗口一起释放），再按当前玩法重建。
-        # 手柄玩法下 _init_keyboard_side 什么都不做，_source 保持 None。
-        self._release_keyboard_side()
-        self._mapper = InputMapper(self._config)
-        self._mapper.set_left_value(self._config.left_stick.value)
-        # 映射重建 = 模式集合可能变了：自动切换状态从头开始（去抖时长也跟着配置走）
-        self._rules = self._make_rules()
-        self._init_keyboard_side()
-        if was_capturing and self._source is not None:
-            # 捕获中改了映射：重建后必须把捕获接回去，否则覆盖层还开着、
-            # 按钮还写着「停止捕获」，实际输入却已经断了。
-            self._source.set_capturing(True)
-            self._apply_capture_state(True)
-            self._append_log("配置已更新，捕获已自动恢复")
+    def _reload_mappings(self, *, modes_changed: bool = False) -> None:
+        """配置里的映射变了：只换输入侧的只读映射表，别的都不动。
+
+        为什么不再「整套重装」：以前改一条键要走 `_rebuild_mapper()`——停捕获、松光标、
+        解掉键盘/鼠标钩子、销毁 Raw Input 窗口，再全部建回来，最后把捕获粘回去。
+        捕获中这一套下来等于输入断一拍、PS5 侧按键全松一次、光标位置也乱跳，
+        而实际需要的只是「锁里换一份已解析映射表」（微秒级）。
+
+        ``modes_changed``：模式集合也变了（新建 / 删除模式、换预设）。这时规则引擎
+        要重建——规则里存着目标模式名。只在改映射的时候**不**重建规则引擎，免得
+        改一条键就把自动切换的锁存 / 去抖状态清掉。
+        """
+        was_mode = self._mapper.mode
+        self._mapper.reload(self._config)
+        if modes_changed:
+            self._rules = self._make_rules()
+        if self._mapper.mode != was_mode:
+            # 当前模式被删掉 / 换预设后落回了默认：覆盖层与日志也得跟上
+            label = self._mode_label(self._mapper.mode)
+            self._overlay.set_mode_text(label)
+            self._append_log(f"当前模式已切到：{label}")
+        mapping_ui.refresh_live_mode(self)
 
     # ------------------------------------------------------------ 杂项
     def _append_log(self, text: str) -> None:
@@ -2787,11 +2872,7 @@ class Ps5KbmApp:
             elif kind == "mode":
                 # ("mode", name) 或 ("mode", (name, reason))：reason 说明「为什么切」
                 name, reason = value if isinstance(value, tuple) else (value, "")
-                self._edit_mode = name
-                self._refresh_mode_ui()
-                label = self._mode_label(name)
-                self._overlay.set_mode_text(label)
-                self._append_log(reason or f"切换到模式：{label}")
+                self._apply_mode_event(name, reason)
             elif kind == "session_lost":
                 if self._bridge is not None:
                     self._append_log(
@@ -2810,11 +2891,12 @@ class Ps5KbmApp:
     def _on_close(self) -> None:
         self._running = False
         self._closed = True
-        # 先取消 Tk 定时器（模式判定 / 手柄轮询 / Raw Input 消息泵），否则关窗时 Tk
-        # 会报 invalid command name
+        # 先取消 Tk 定时器（模式判定 / 手柄轮询 / Raw Input 消息泵 / 界面心跳），否则关窗时
+        # Tk 会报 invalid command name
         self._stop_auto_switch()
         self._stop_controller_poll()
         self._stop_pump_loop()
+        self._stop_ui_heartbeat()
         try:
             self._overlay.hide()
         except Exception:  # noqa: BLE001

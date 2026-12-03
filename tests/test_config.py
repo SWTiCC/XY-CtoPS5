@@ -490,7 +490,8 @@ class PresetRulesTests(unittest.TestCase):
     """自动切换规则跟按键预设绑在一起（一个游戏一套）。"""
 
     def test_builtin_preset_carries_gta6_rule(self):
-        raw = config.load_preset("gta6")
+        # 只读内置预设：用户目录的同名预设会覆盖它，测试不能跟着本机数据走
+        raw = config.load_builtin_preset("gta6")
         self.assertTrue(raw.get("auto_switch"))
         rules = config.build_config({**raw, "preset": "gta6"}).rules
         self.assertEqual([rule.target for rule in rules], ["driving"])

@@ -416,5 +416,86 @@ class StickActionTests(unittest.TestCase):
         self.assertAlmostEqual(mapper.left_value, 0.3)
 
 
+class ModeReadTests(unittest.TestCase):
+    """读当前模式不能拿 mapper 的锁（否则会和 tick 线程 + Tk 互斥量形成互等）。"""
+
+    def test_mode_read_does_not_wait_for_lock(self):
+        import threading
+
+        mapper = InputMapper(make_config())
+        result: dict[str, str] = {}
+        mapper._lock.acquire()
+        try:
+            worker = threading.Thread(target=lambda: result.update(mode=mapper.mode))
+            worker.start()
+            worker.join(0.5)
+            self.assertFalse(worker.is_alive(), "mode 读取被锁挡住了")
+            self.assertEqual(result.get("mode"), "default")
+        finally:
+            mapper._lock.release()
+
+    def test_mode_reflects_set_mode(self):
+        mapper = InputMapper(make_config())
+        mapper.set_mode("default")
+        self.assertEqual(mapper.mode, "default")
+
+
+class ReloadTests(unittest.TestCase):
+    """配置改动只换「已解析映射表」：同一个 mapper，钩子不用重建，也不能卡键。"""
+
+    def _config_with_driving(self) -> AppConfig:
+        config = make_config()
+        config.modes["driving"] = ModeConfig(
+            label="驾驶",
+            keyboard_sticks={"up": ["w"]},
+            keyboard_buttons={"w": "R2", "space": "CROSS"},
+        )
+        return config
+
+    def test_换映射表不用新建_mapper(self):
+        config = make_config()
+        mapper = InputMapper(config)
+        config.modes["default"].keyboard_buttons["space"] = "TRIANGLE"
+        mapper.reload(config)
+        mapper.on_key("space", True)
+        self.assertIn(("TRIANGLE", "press"), mapper.tick(0.004).events)
+
+    def test_改键那一刻按着的按钮会被释放(self):
+        """`_pressed` 必须保留：清了就不知道该给主机补发哪些 release。"""
+        config = make_config()
+        mapper = InputMapper(config)
+        mapper.on_key("space", True)
+        self.assertIn(("CROSS", "press"), mapper.tick(0.004).events)
+        mapper.reload(config)
+        self.assertIn(("CROSS", "release"), mapper.tick(0.004).events)
+        self.assertEqual(mapper.tick(0.004).events, [])
+
+    def test_当前模式还在就继续用(self):
+        config = self._config_with_driving()
+        mapper = InputMapper(config)
+        self.assertTrue(mapper.set_mode("driving"))
+        mapper.reload(config)
+        self.assertEqual(mapper.mode, "driving")
+
+    def test_当前模式被删掉就落回默认(self):
+        config = self._config_with_driving()
+        mapper = InputMapper(config)
+        self.assertTrue(mapper.set_mode("driving"))
+        del config.modes["driving"]
+        mapper.reload(config)
+        self.assertEqual(mapper.mode, "default")
+
+    def test_新建的模式能立刻切过去(self):
+        config = make_config()
+        mapper = InputMapper(config)
+        config.modes["driving"] = ModeConfig(label="驾驶", keyboard_buttons={"w": "R2"})
+        mapper.reload(config)
+        self.assertIn("driving", mapper.mode_names)
+        self.assertTrue(mapper.set_mode("driving"))
+        mapper.on_key("w", True)
+        self.assertIn(("R2", "press"), mapper.tick(0.004).events)
+
+
 if __name__ == "__main__":
     unittest.main()
+

@@ -30,6 +30,8 @@ RIM_TYPEMOUSE = 0
 _PM_REMOVE = 0x0001
 # RAWMOUSE.usFlags 位：绝对坐标（远程桌面注入就是这种）
 MOUSE_MOVE_ABSOLUTE = 0x01
+# 一轮消息泵最多取多少条：高报点率鼠标下不设上限会让界面线程卡在循环里出不来
+_MAX_MESSAGES_PER_PUMP = 512
 
 WNDPROC = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
@@ -181,7 +183,7 @@ class RawMouseReader:
             return False
 
     def pump(self) -> None:
-        """排空消息队列；由主线程定时调用（非阻塞）。
+        """排空**本窗口**的消息；由主线程定时调用（非阻塞）。
 
         WM_INPUT 直接从消息里取 HRAWINPUT 处理，**不再让原生代码回调 Python**。
         窗口过程改成系统自带的 DefWindowProc（见 `_create_window`），
@@ -189,11 +191,25 @@ class RawMouseReader:
         「DispatchMessageW（会释放 GIL）里跑 Python 窗口过程」在实机上触发过
         致命错误：PyEval_RestoreThread ... the current Python thread state is NULL。
         消息仍然照常 Dispatch 一次，让系统完成 WM_INPUT 的缓冲区清理。
+
+        **必须按 hwnd 过滤**：传 None 会把整个线程的消息都取走，包括 Tk 自己的
+        鼠标 / 键盘 / 重绘消息。本函数是在 `after` 回调里跑的（Tcl 事件循环内部），
+        在那里把 Tk 的消息 Dispatch 掉，等于让 Tk 的窗口过程在 Tcl 之外重入——
+        实机上表现为「过一段时间界面未响应」（Windows AppHang），以及拖窗口弹回。
+        WM_INPUT 是投递到本窗口的，按 hwnd 过滤既不丢数据，也不再碰 Tk 的消息。
+
+        另外限制每轮最多取 `_MAX_MESSAGES_PER_PUMP` 条：鼠标报点率很高时
+        （1000~8000 Hz），一轮里的消息可能永远排不空，界面线程会一直卡在
+        这个循环里出不去，同样表现为未响应。剩下的让下一轮（8ms 后）接着取。
         """
         if self._hwnd is None:
             return
         msg = wintypes.MSG()
-        while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, _PM_REMOVE):
+        budget = _MAX_MESSAGES_PER_PUMP
+        while budget > 0 and user32.PeekMessageW(
+            ctypes.byref(msg), self._hwnd, 0, 0, _PM_REMOVE
+        ):
+            budget -= 1
             if msg.message == WM_INPUT:
                 # MSDN：lParam 才是 HRAWINPUT 句柄
                 self._handle_input(int(msg.lParam))

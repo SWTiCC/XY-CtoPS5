@@ -40,12 +40,35 @@ def bulk_build(root):
             pass
 
 
+# 字体对象缓存：(size, bold, mono) → CTkFont。同一个组合只造一个，活到进程结束。
+_FONT_CACHE: dict[tuple[int, bool, bool], ctk.CTkFont] = {}
+
+
 def font(size: int, bold: bool = False, mono: bool = False) -> ctk.CTkFont:
-    return ctk.CTkFont(
+    """取共享字体对象（同参数只创建一次）。
+
+    为什么必须缓存（这是真机死锁的根因之一，详见 docs/plans/2026-12-02-界面卡死排查.md）：
+        `ctk.CTkFont` 继承 `tkinter.font.Font`，它的 `__del__` 会调 Tcl 去删字体
+        （`tkinter/font.py:121`）。以前每个控件各造一个字体，切模式 / 换预设时整块
+        界面重建，一次丢掉几百个字体对象；而 Python 的 GC 可能在**任意线程**上跑，
+        250Hz 的 tick 线程就撞上过：
+            tick 线程持有 InputMapper 的锁 → 触发 GC → 字体析构里调 Tcl（要 Tk 互斥量）
+            界面线程正持有 Tk 互斥量、等 InputMapper 的锁
+        两头互等，界面卡死 20 秒（AppHang）。
+        缓存之后字体只在界面线程创建一次、再也不会被析构，这条死锁链就断了。
+        顺带：控件创建少一次 Tcl 往返（`font create` + `font actual`），重建也更快。
+    """
+    key = (int(size), bool(bold), bool(mono))
+    cached = _FONT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    created = ctk.CTkFont(
         family=T.FONT_MONO if mono else T.FONT_FAMILY,
-        size=size,
-        weight="bold" if bold else "normal",
+        size=key[0],
+        weight="bold" if key[1] else "normal",
     )
+    _FONT_CACHE[key] = created
+    return created
 
 
 def primary_button(parent, text: str, command, width: int = 0, height: int = 40):
