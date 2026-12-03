@@ -37,10 +37,10 @@ from . import (
     probe,
     run_tuning_ui,
     run_ui,
-    rule_editing,
     rule_engine,
-    rules_ui,
+    state_ui,
     stall_watch,
+    state_machine,
     trigger_filter,
     ui_pages,
     windows,
@@ -81,11 +81,12 @@ class Ps5KbmApp:
         # 最近几帧原始扳机块：载具判定变化时打进日志，方便事后核对（环形缓冲）
         self._trigger_trace: deque = deque(maxlen=8)
         self._auto_job: str | None = None
-        # 自动切换编辑页：当前编辑的规则 id 与实时灯定时器
-        self._edit_rule_id: str = ""
-        self._rule_lamp_job: str | None = None
+        # 自动切换编辑页：当前编辑的转换 id / 状态 + 实时灯定时器
+        self._edit_transition: str = ""
+        self._edit_state: str = ""
+        self._state_lamp_job: str | None = None
         # 自动切换编辑面板（弹窗，按需创建）
-        self._rules_window = None
+        self._state_window = None
         # 关窗标志：定时器靠它决定要不要继续续期
         self._closed = False
         self._setup_logging()
@@ -341,16 +342,28 @@ class Ps5KbmApp:
         self._mapper = InputMapper(self._config)
         self._mapper.set_left_value(self._config.left_stick.value)
         self._edit_mode = self._config.current_mode
-        self._rules = self._make_rules()
+        self._machine = self._make_machine()
         # 键鼠侧对象不在这里建：由 _sync_input_lifecycle 按当前玩法决定要不要实例化，
         # 手柄玩法下这台机器上不该存在任何键鼠监听对象。
         self._source = None
         self._source_ready = False
         return self._config
 
-    def _make_rules(self) -> rule_engine.RuleEngine:
-        """按当前配置造一个规则引擎（规则表来自预设，去抖已在规则里）。"""
-        return rule_engine.RuleEngine(self._config.rules, default_mode="default")
+    def _make_machine(self) -> state_machine.ModeStateMachine:
+        """按配置里的状态机造一份引擎（规格深拷贝：面板改数据不影响正在跑的那份）。"""
+        modes = set(self._config.modes)
+        return state_machine.ModeStateMachine(
+            copy.deepcopy(self._config.state_machine),
+            valid_states=modes,
+            now=time.monotonic(),
+        )
+
+    def _rebuild_auto_switch(self, *, reason: str) -> None:
+        """规则 / 模式集合变了：重建状态机，并对齐到实际正在用的模式。"""
+        self._machine = self._make_machine()
+        self._machine.set_state(
+            self._mapper.mode, now=time.monotonic(), reason=reason
+        )
 
     def _mode_label(self, name: str) -> str:
         mode = self._config.modes.get(name)
@@ -403,22 +416,27 @@ class Ps5KbmApp:
         mapping_ui.refresh_mapping_list(self)
         mapping_ui.refresh_stick_keys(self)
 
-    def add_mode(self) -> None:
+    def add_mode(self, base_mode: str | None = None) -> str | None:
+        """新建状态（= 映射模式）：复制 ``base_mode`` 的键位（默认当前编辑模式）。
+
+        返回新模式的 id；取消 / 重名返回 None。
+        """
         dialog = ctk.CTkInputDialog(
-            text="新模式名称（会显示在透明窗口右上角）", title="新建模式"
+            text="新状态名称（会显示在透明窗口右上角）；键位先复制当前选中的状态。",
+            title="新建状态",
         )
         label = (dialog.get_input() or "").strip()
         if not label:
-            return
+            return None
         if self._mode_label_taken(label):
             messagebox.showwarning(
-                "模式重名", f"已经有一个模式叫「{label}」了，换个名字吧。"
+                "状态重名", f"已经有一个状态叫「{label}」了，换个名字吧。"
             )
-            return
+            return None
         name = f"mode{len(self._config.modes) + 1}"
         while name in self._config.modes:
             name += "_"
-        base = self._mode_cfg()
+        base = self._config.modes.get(base_mode or "") or self._mode_cfg()
         self._config.modes[name] = config.ModeConfig(
             label=label,
             keyboard_sticks=copy.deepcopy(base.keyboard_sticks),
@@ -427,44 +445,71 @@ class Ps5KbmApp:
         )
         self._edit_mode = name
         self._reload_mappings(modes_changed=True)
-        self._refresh_mode_ui(rules=True)
+        self._refresh_mode_ui(state_editor=True)
         self._persist()
-        self._append_log(f"已新建模式：{label}")
+        self._append_log(f"已新建状态：{label}")
+        return name
 
-    def rename_mode(self) -> None:
-        mode = self._mode_cfg()
-        dialog = ctk.CTkInputDialog(text="新的模式名称", title="重命名模式")
+    def rename_mode(self, name: str | None = None) -> bool:
+        """重命名状态；``name`` 省略时改当前编辑的那个。返回是否真的改了。"""
+        target = name or self._edit_mode
+        mode = self._config.modes.get(target)
+        if mode is None:
+            return False
+        dialog = ctk.CTkInputDialog(text="新的状态名称", title="重命名状态")
         label = (dialog.get_input() or "").strip()
         if not label:
-            return
-        if self._mode_label_taken(label, exclude=self._edit_mode):
+            return False
+        if self._mode_label_taken(label, exclude=target):
             messagebox.showwarning(
-                "模式重名", f"已经有一个模式叫「{label}」了，换个名字吧。"
+                "状态重名", f"已经有一个状态叫「{label}」了，换个名字吧。"
             )
-            return
+            return False
         mode.label = label
-        self._refresh_mode_ui(rules=True)
+        self._refresh_mode_ui(state_editor=True)
         self._persist()
+        return True
 
-    def remove_mode(self) -> None:
-        name = self._edit_mode
-        if name == "default":
-            messagebox.showwarning("提示", "默认模式不能删除")
-            return
+    def remove_mode(self, name: str | None = None) -> bool:
+        """删除状态；``name`` 省略时删当前编辑的那个。返回是否真的删了。"""
+        target = name or self._edit_mode
+        if target == "default":
+            messagebox.showwarning("提示", "默认状态不能删除")
+            return False
+        if target not in self._config.modes:
+            return False
         if not messagebox.askyesno(
-            "确认删除", f"删除模式「{self._mode_label(name)}」？"
+            "确认删除",
+            f"删除状态「{self._mode_label(target)}」？\n指向它的转换会一起删掉。",
         ):
-            return
-        del self._config.modes[name]
+            return False
+        del self._config.modes[target]
+        dropped = self._drop_state_transitions(target)
         # 删掉的正好是运行中的那个模式：current_mode 别在配置里留个不存在的名字
         # （下次启动会落回默认，但状态显示与看门狗现场会报一个幽灵模式名）
-        if self._config.current_mode == name:
+        if self._config.current_mode == target:
             self._config.current_mode = "default"
         self._edit_mode = "default"
         self._reload_mappings(modes_changed=True)
-        self._refresh_mode_ui(rules=True)
+        self._refresh_mode_ui(state_editor=True)
         self._persist()
-        self._append_log("模式已删除")
+        self._append_log(
+            f"状态已删除（同时删掉 {dropped} 条转换）" if dropped else "状态已删除"
+        )
+        return True
+
+    def _drop_state_transitions(self, name: str) -> int:
+        """删掉状态后，把从它出发 / 指向它的转换一起清掉（不留死边）。"""
+        spec = self._config.state_machine
+        kept = [
+            item for item in spec.transitions if item.source != name and item.target != name
+        ]
+        removed = len(spec.transitions) - len(kept)
+        if removed:
+            spec.transitions = kept
+            if spec.initial == name:
+                spec.initial = "default"
+        return removed
 
     def set_mode_switch_key(self) -> None:
         """用按键捕获框设置模式切换键。"""
@@ -490,21 +535,25 @@ class Ps5KbmApp:
 
         KeyCaptureDialog(self.root, on_captured)
 
-    def _refresh_mode_ui(self, *, rules: bool = False) -> None:
+    def _refresh_mode_ui(self, *, state_editor: bool = False) -> None:
         """同步「模式」相关的界面。
 
-        ``rules``：规则面板要不要一起重画。只有增删 / 改名模式、换预设这类会改变
-        规则显示内容的操作才需要 —— 重画一次规则面板要 500ms（界面线程），而单纯
-        切模式时规则一个字都没变，却被每次切模式顺带重画，是最频繁的浪费。
+        ``state_editor``：自动切换面板要不要一起重画。只有增删 / 改名模式、换预设这类
+        会改变状态机显示内容的操作才需要 —— 重画一次条件树要几百毫秒（界面线程），
+        而单纯切模式时转换一条都没变，却被每次切模式顺带重画，是最频繁的浪费。
         """
         mapping_ui.refresh_mode_ui(self)
         mapping_ui.refresh_mapping_list(self)
         mapping_ui.refresh_stick_keys(self)
-        if rules and rules_ui.window_alive(self):
-            rules_ui.refresh_rules_page(self)
+        if state_editor and state_ui.window_alive(self):
+            state_ui.refresh_state_page(self)
 
     def _on_mode_switch(self) -> None:
-        """模式切换键：循环切到下一个模式（只在捕获时生效，由输入层保证）。"""
+        """模式切换键：循环切到下一个模式（只在捕获时生效，由输入层保证）。
+
+        跑在键盘钩子线程：这里只做输入侧的切换，再把「状态机该进入哪个状态」丢回界面
+        线程处理——状态机不允许被两个线程同时改（旧版就是钩子线程直接改引擎状态）。
+        """
         names = list(self._config.modes)
         if len(names) <= 1:
             return
@@ -513,9 +562,7 @@ class Ps5KbmApp:
         nxt = names[(index + 1) % len(names)]
         if not self._switch_mode(nxt):
             return
-        # 玩家自己切的：别被规则立刻切回去（正成立的规则要等它冷掉一次）；
-        # 但如果是切进某条规则管的模式，规则继续接手（自动退出照常生效）
-        self._rules.notify_manual_switch(time.monotonic(), self._signals, nxt)
+        self._ui_queue.put(("manual_mode", nxt))
 
     def _apply_mode_event(self, name: str, reason: str = "") -> None:
         """运行时模式变了（手动切换键 / 规则自动切换都走这里）。
@@ -555,11 +602,13 @@ class Ps5KbmApp:
 
     # ------------------------------------------------- 规则驱动的模式自动切换
     def _evaluate_auto_switch(self) -> None:
-        """每 100ms 判一次「要不要按规则切模式」（跑在界面线程）。
+        """每 100ms 让状态机判一次「该走哪条转换」（跑在界面线程）。
 
-        只在键鼠玩法 + 会话连着时判定：手柄玩法下映射模式不影响输入，切了没有意义。
-        定时器本身从启动一直续到关窗（没连会话时只做一次判断就返回），否则连上之前
-        就把自己停了。
+        只在键鼠玩法 + 会话连着 + 自动切换开着时判定：手柄玩法下映射模式不影响输入，
+        切了没有意义。定时器本身从启动一直续到关窗（没连会话时只做一次判断就返回），
+        否则连上之前就把自己停了。
+
+        与编辑面板无关：面板开没开，这里都照常判定；面板只是「看和改」的窗口。
         """
         self._auto_job = None
         if self._closed:
@@ -571,31 +620,28 @@ class Ps5KbmApp:
                 and not self._controller_mode()
                 and self._config.auto_switch
             ):
-                decision = self._rules.update(
-                    time.monotonic(),
-                    self._mapper.mode,
-                    self._signals,
-                    self._config.modes,
-                )
+                now = time.monotonic()
+                decision = self._machine.update(now, self._signals)
                 if decision is not None:
-                    self._apply_auto_switch(decision)
+                    self._apply_state_transition(decision)
         except Exception as exc:  # noqa: BLE001 - 判定出错不能拖垮界面线程
-            logging.getLogger(__name__).warning("规则自动切换判定失败：%s", exc)
+            logging.getLogger(__name__).warning("自动切换判定失败：%s", exc)
         finally:
             if not self._closed:
                 self._auto_job = self.root.after(AUTO_SWITCH_TICK_MS, self._evaluate_auto_switch)
 
-    def _apply_auto_switch(self, decision: rule_engine.RuleDecision) -> None:
-        """执行规则引擎的决定，并在日志里说清「为什么切」。"""
-        label = self._mode_label(decision.mode)
-        if decision.leaving:
-            reason = f"规则切模式：「{decision.rule_label}」条件结束 → 回「{label}」"
-        else:
-            reason = f"规则切模式：「{decision.rule_label}」成立 → 「{label}」"
-        # 除了界面日志，再写一份到日志文件：出问题能回溯（面板日志不进文件）
-        logging.getLogger("ps5kbm.mode").info(reason)
-        # 切入时把正按着的移动键带过去：跑着按 F 上车，油门不会掉一拍
-        self._switch_mode(decision.mode, reason, carry_movement=not decision.leaving)
+    def _apply_state_transition(self, decision: state_machine.TransitionDecision) -> None:
+        """执行状态机的一次转移并切模式。
+
+        状态转移本身已经有 INFO 日志（``状态：默认 → 驾驶（转换[上车] 成立 0.32s）``），
+        这里只负责切模式与界面提示。
+        """
+        label = self._mode_label(decision.target)
+        reason = f"转换「{decision.transition_label}」成立 → 「{label}」"
+        # 切入新状态时把正按着的移动键带过去：跑着按 F 上车，油门不会掉一拍；
+        # 回到初始状态（下车）则不带，免得松开手还继续走
+        carry = decision.target != self._machine.spec.initial
+        self._switch_mode(decision.target, reason, carry_movement=carry)
 
     def _note_trigger_change(self, before: str, after: str) -> None:
         """扳机块分类变化（跑在协议线程）：按「信号」措辞写日志。
@@ -622,37 +668,24 @@ class Ps5KbmApp:
                 trace_right.hex(),
             )
 
-    def _rule_target_options(self) -> tuple[list[str], dict[str, str]]:
-        """规则目标下拉的选项：显示名 → 模式 id。
-
-        默认模式是「回退目标」，不能当规则的目标（否则进退互相打架），所以排除在外。
-        """
-        labels: list[str] = []
-        mapping: dict[str, str] = {}
-        for name in self._config.modes:
-            if name == "default":
-                continue
-            text = self._mode_option_for(name)
-            labels.append(text)
-            mapping[text] = name
-        return labels, mapping
-
-    def _rules_changed(self, message: str = "", scopes: tuple = ()) -> None:
-        """编辑面板改了规则：重建引擎 → 立刻写盘 → 按需重画面板。
+    def _machine_changed(self, message: str = "", scopes: tuple = ()) -> None:
+        """编辑面板改了状态机：换规格 → 立刻写盘 → 按需重画面板。
 
         重画一律推迟一拍（``after(1)``）：调用方可能正是马上要被销毁的那个控件。
-        ``scopes`` 说明该重画哪几块（``"header"`` / ``"list"`` / ``"detail"``）：
+        ``scopes`` 说明该重画哪几块（``"header"`` / ``"graph"`` / ``"list"`` / ``"detail"``）：
         改前缀、改按钮这类「控件本来就显示着新值」的改动传空 —— 一秒的重画只为了
         刷新一行文字，不值得。
         """
-        self._rules.set_rules(self._config.rules)
+        self._machine.set_spec(
+            copy.deepcopy(self._config.state_machine), now=time.monotonic()
+        )
         self._persist()
         if message:
             self._append_log(message)
         if not scopes:
             return
         try:
-            self.root.after(1, lambda: rules_ui.refresh_rules_page(self, scopes))
+            self.root.after(1, lambda: state_ui.refresh_state_page(self, scopes))
         except Exception:  # noqa: BLE001 - 关窗过程中 Tk 可能已经没了
             pass
 
@@ -660,22 +693,27 @@ class Ps5KbmApp:
         """映射页那个「启用自动切换」开关：只关判定，不删规则。"""
         enabled = bool(self._auto_switch_var.get())
         self._config.auto_switch = enabled
-        self._rules.reset()
+        # 状态机不需要回到初始状态（那会和实际模式脱节），只把计时清零
+        self._machine.set_state(
+            self._mapper.mode,
+            now=time.monotonic(),
+            reason="自动切换已启用" if enabled else "自动切换已停用",
+        )
         self._persist()
-        mapping_ui.refresh_rules_row(self)
-        if rules_ui.window_alive(self):
-            rules_ui.refresh_rules_page(self)
-        self._append_log("自动切换已启用" if enabled else "自动切换已停用（规则还在）")
+        mapping_ui.refresh_state_row(self)
+        if state_ui.window_alive(self):
+            state_ui.refresh_state_page(self)
+        self._append_log("自动切换已启用" if enabled else "自动切换已停用（转换还在）")
 
-    def open_rules_editor(self) -> None:
-        """打开自动切换编辑面板（映射页「编辑规则…」的唯一入口）。"""
-        rules_ui.open_editor(self)
+    def open_state_editor(self) -> None:
+        """打开自动切换编辑面板（映射页「编辑状态机…」的唯一入口）。"""
+        state_ui.open_editor(self)
 
-    def _refresh_rules_ui(self) -> None:
-        """规则/开关变了：映射页那一行同步，面板开着的话也一起刷。"""
-        mapping_ui.refresh_rules_row(self)
-        if rules_ui.window_alive(self):
-            rules_ui.refresh_rules_page(self)
+    def _refresh_state_ui(self) -> None:
+        """状态机/开关变了：映射页那一行同步，面板开着的话也一起刷。"""
+        mapping_ui.refresh_state_row(self)
+        if state_ui.window_alive(self):
+            state_ui.refresh_state_page(self)
     def _stop_auto_switch(self) -> None:
         """取消判定定时器（关窗时用）。"""
         job = self._auto_job
@@ -1181,7 +1219,7 @@ class Ps5KbmApp:
         self._sync_input_lifecycle()
         # 新会话：信号证据与自动切换状态都从零开始，避免上一个会话的残留
         self._signals.reset()
-        self._rules.reset()
+        self._machine.reset(now=time.monotonic(), state=self._mapper.mode)
         self._running = True
         self._tick_task = asyncio.run_coroutine_threadsafe(self._tick_loop(), self._loop)
         self._append_log("输入通道就绪，按 F8 或点按钮开始捕获")
@@ -1209,7 +1247,7 @@ class Ps5KbmApp:
         self._bridge = None
         # 会话没了：证据与自动切换状态一起清掉
         self._signals.reset()
-        self._rules.reset()
+        self._machine.reset(now=time.monotonic(), state=self._mapper.mode)
         self._connecting = False
         self._connect_error = ""
         self._apply_capture_state(False)
@@ -1579,7 +1617,7 @@ class Ps5KbmApp:
         self._config.controller.mode = mode
         # 换了玩法：判定用的证据和自动切换状态都不再适用
         self._signals.reset()
-        self._rules.reset()
+        self._machine.reset(now=time.monotonic(), state=self._mapper.mode)
         self._input_mode_var.set(label)
         self._enter_input_side(mode)
         self._apply_capture_state(False)
@@ -2753,7 +2791,7 @@ class Ps5KbmApp:
         self._config.modes = built.modes
         self._config.auto_switch = built.auto_switch
         # 规则跟着预设走：换预设 = 换这个游戏的一套规则
-        self._config.rules = list(built.rules)
+        self._config.state_machine = built.state_machine
         self._config.mode_switch = built.mode_switch
         # 去抖时长属于「玩法手感」，跟着预设走（其余手感参数仍由 tuning.json 独立管理）
         self._config.auto_hold = built.auto_hold
@@ -2763,7 +2801,12 @@ class Ps5KbmApp:
         self._config.current_mode = "default"
         self._edit_mode = "default"
         # 规则属于预设内容：换预设 = 换整套规则，编辑页也要跟着换
-        self._edit_rule_id = self._config.rules[0].id if self._config.rules else ""
+        self._edit_transition = (
+            self._config.state_machine.transitions[0].id
+            if self._config.state_machine.transitions
+            else ""
+        )
+        self._edit_state = self._config.state_machine.initial
         self._preset_var.set(preset)
         self._preset_owner = preset
         self._reload_mappings(modes_changed=True)
@@ -2808,14 +2851,14 @@ class Ps5KbmApp:
         捕获中这一套下来等于输入断一拍、PS5 侧按键全松一次、光标位置也乱跳，
         而实际需要的只是「锁里换一份已解析映射表」（微秒级）。
 
-        ``modes_changed``：模式集合也变了（新建 / 删除模式、换预设）。这时规则引擎
-        要重建——规则里存着目标模式名。只在改映射的时候**不**重建规则引擎，免得
-        改一条键就把自动切换的锁存 / 去抖状态清掉。
+        ``modes_changed``：模式集合也变了（新建 / 删除模式、换预设）。这时自动切换
+        要重建——规则的进入 / 退出条件里存着模式名，规则引擎与状态机都跟着换一份。
+        只在改映射的时候**不**重建，免得改一条键就把状态机的计时 / 锁存状态清掉。
         """
         was_mode = self._mapper.mode
         self._mapper.reload(self._config)
         if modes_changed:
-            self._rules = self._make_rules()
+                self._rebuild_auto_switch(reason="模式集合已变")
         if self._mapper.mode != was_mode:
             # 当前模式被删掉 / 换预设后落回了默认：覆盖层与日志也得跟上
             label = self._mode_label(self._mapper.mode)
@@ -2873,6 +2916,11 @@ class Ps5KbmApp:
                 # ("mode", name) 或 ("mode", (name, reason))：reason 说明「为什么切」
                 name, reason = value if isinstance(value, tuple) else (value, "")
                 self._apply_mode_event(name, reason)
+            elif kind == "manual_mode":
+                # 玩家按切换键切了模式：状态机跟着进入那个状态（界面线程，单线程改）
+                self._machine.set_state(
+                    value, now=time.monotonic(), reason="手动切换"
+                )
             elif kind == "session_lost":
                 if self._bridge is not None:
                     self._append_log(

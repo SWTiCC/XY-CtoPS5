@@ -51,3 +51,5 @@ ui-stall.log
 
 # 手工改配置前的本地备份
 *.json.bak
+# 冒烟脚本的临时截图
+.state-editor.png

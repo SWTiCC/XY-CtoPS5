@@ -132,7 +132,7 @@ def build_mapping_page(app, parent) -> ctk.CTkFrame:
     app._live_mode_label.bind("<Button-1>", lambda _event: app.follow_live_mode())
     refresh_live_mode(app)
 
-    # 第三行：自动切换（规则跟当前预设绑在一起，一个游戏一套）
+    # 第三行：自动切换（状态机跟当前预设绑在一起，一个游戏一套）
     auto_row = ctk.CTkFrame(inner, fg_color="transparent")
     auto_row.pack(fill="x", pady=(T.S2, 0))
     ctk.CTkLabel(
@@ -153,18 +153,18 @@ def build_mapping_page(app, parent) -> ctk.CTkFrame:
         checkbox_height=16,
     )
     app._auto_switch_box.pack(side="left")
-    app._rules_summary_label = ctk.CTkLabel(
+    app._state_summary_label = ctk.CTkLabel(
         auto_row, text="", font=font(T.XS), text_color=T.TEXT_FAINT
     )
-    app._rules_summary_label.pack(side="left", padx=T.S3)
+    app._state_summary_label.pack(side="left", padx=T.S3)
     secondary_button(
         auto_row,
-        "编辑规则…",
-        lambda: app.open_rules_editor(),
-        width=88,
+        "编辑状态机…",
+        lambda: app.open_state_editor(),
+        width=96,
         height=28,
     ).pack(side="right")
-    refresh_rules_row(app)
+    refresh_state_row(app)
 
     list_card = build_card(page, "按键映射", "双击或点编辑修改；支持单按钮、组合键、序列")
     list_card.pack(fill="both", expand=True)
@@ -377,7 +377,7 @@ def refresh_mode_ui(app) -> None:
             text=f"切换键 {display_key(app._config.mode_switch)}"
         )
     refresh_live_mode(app)
-    refresh_rules_row(app)
+    refresh_state_row(app)
 
 
 def refresh_live_mode(app) -> None:
@@ -392,22 +392,24 @@ def refresh_live_mode(app) -> None:
     label.configure(text=f"运行中：{app._mode_label(app._mapper.mode)}")
 
 
-def refresh_rules_row(app) -> None:
-    """同步「自动切换」那一行：开关状态与规则摘要（规则跟着当前预设走）。"""
-    summary = getattr(app, "_rules_summary_label", None)
+def refresh_state_row(app) -> None:
+    """同步「自动切换」那一行：开关状态与状态机摘要（跟着当前预设走）。"""
+    summary = getattr(app, "_state_summary_label", None)
     if summary is None:
         return
     box = getattr(app, "_auto_switch_box", None)
     if box is not None:
         app._auto_switch_var.set(bool(app._config.auto_switch))
-    rules = app._config.rules
-    if not rules:
-        summary.configure(text="这个预设还没有规则")
+    spec = app._config.state_machine
+    if not spec.transitions:
+        summary.configure(text="这个预设还没有转换")
         return
     targets = "、".join(
-        dict.fromkeys(f"「{app._mode_label(rule.target)}」" for rule in rules)
+        dict.fromkeys(
+            f"「{app._mode_label(item.target)}」" for item in spec.transitions
+        )
     )
-    text = f"{len(rules)} 条规则 → {targets}"
+    text = f"{len(spec.transitions)} 条转换 → {targets}"
     if not app._config.auto_switch:
         text += "（已停用）"
     summary.configure(text=text)

@@ -3,7 +3,7 @@
 ; Output: dist\XY-CtoPS5-Setup.exe (single-file installer)
 
 #define AppName "XY-CtoPS5"
-#define AppVersion "0.4.2"
+#define AppVersion "0.4.3"
 #define AppExe "XY-CtoPS5.exe"
 #define AppPublisher "XY-CtoPS5"
 

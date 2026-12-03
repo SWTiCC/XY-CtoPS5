@@ -16,7 +16,7 @@ sys.path.insert(0, ROOT)
 
 import customtkinter as ctk  # noqa: E402
 
-from ps5kbm import connect_ui, mapping_ui, rules_ui  # noqa: E402
+from ps5kbm import connect_ui, mapping_ui, state_ui  # noqa: E402
 from ps5kbm.app import Ps5KbmApp  # noqa: E402
 
 ROUNDS = 5
@@ -72,15 +72,18 @@ timed(
     lambda: app._apply_mode_event(app._config.current_mode, "bench 切模式"),
 )
 timed("摇杆方向键重建", lambda: mapping_ui.refresh_stick_keys(app))
-timed("自动切换那一行", lambda: mapping_ui.refresh_rules_row(app))
+timed("自动切换那一行", lambda: mapping_ui.refresh_state_row(app))
 timed("模式下拉刷新", lambda: mapping_ui.refresh_mode_ui(app))
 timed("切页面 运行", lambda: app.show_page("run"))
 timed("切页面 映射", lambda: app.show_page("mapping"))
 
 app.show_page("mapping")
-app.open_rules_editor()
+app.open_state_editor()
 root.update()
-timed("规则面板整页重画", lambda: rules_ui.refresh_rules_page(app))
+timed("状态机面板整页重画", lambda: state_ui.refresh_state_page(app))
+timed("状态机面板（只刷状态图）", lambda: state_ui.refresh_state_page(app, ("graph",)))
+timed("状态机面板（状态+出边）", lambda: state_ui.refresh_state_page(app, ("list",)))
+timed("状态机面板（条件详情）", lambda: state_ui.refresh_state_page(app, ("detail",)))
 
 # 收尾前先停心跳与看门狗：销毁几百个控件要好几秒，不停会在 ui-stall.log 里
 # 写出「界面无响应」的假现场，干扰真机排查

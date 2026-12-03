@@ -162,13 +162,13 @@ class RefreshModeUiTests(unittest.TestCase):
             mock.patch.object(app_module.mapping_ui, "refresh_mode_ui"),
             mock.patch.object(app_module.mapping_ui, "refresh_mapping_list"),
             mock.patch.object(app_module.mapping_ui, "refresh_stick_keys"),
-            mock.patch.object(app_module.rules_ui, "window_alive", return_value=True),
-            mock.patch.object(app_module.rules_ui, "refresh_rules_page") as refresh,
+            mock.patch.object(app_module.state_ui, "window_alive", return_value=True),
+            mock.patch.object(app_module.state_ui, "refresh_state_page") as refresh,
         ):
             app_module.Ps5KbmApp._refresh_mode_ui(SimpleNamespace())
             refresh.assert_not_called()
             # 增删 / 改名模式才需要：规则里显示着模式名
-            app_module.Ps5KbmApp._refresh_mode_ui(SimpleNamespace(), rules=True)
+            app_module.Ps5KbmApp._refresh_mode_ui(SimpleNamespace(), state_editor=True)
             refresh.assert_called_once()
 
 
@@ -250,11 +250,11 @@ class ReloadMappingsTests(unittest.TestCase):
         self.app._config = SimpleNamespace()
         self.app._mapper = mock.Mock()
         self.app._mapper.mode = "default"
-        self.app._rules = "旧规则引擎"
         self.app._overlay = SimpleNamespace(set_mode_text=self.overlay_texts.append)
         self.app._append_log = self.logs.append
         self.app._mode_label = lambda name: self.LABELS.get(name, name)
-        self.app._make_rules = lambda: "新规则引擎"
+        # 模式集合变了才会重建自动切换（状态机）
+        self.app._rebuild_auto_switch = mock.Mock()
         # 重装输入层的两个入口：这条路径一个都不许碰
         self.app._release_keyboard_side = mock.Mock()
         self.app._init_keyboard_side = mock.Mock()
@@ -270,12 +270,16 @@ class ReloadMappingsTests(unittest.TestCase):
         self.app._mapper.reload.assert_called_once_with(self.app._config)
         self.app._release_keyboard_side.assert_not_called()
         self.app._init_keyboard_side.assert_not_called()
-        # 改一条键不该重置自动切换的锁存 / 去抖状态
-        self.assertEqual(self.app._rules, "旧规则引擎")
+        # 改一条键不该重置自动切换的计时 / 锁存状态
+        self.app._rebuild_auto_switch.assert_not_called()
 
-    def test_模式集合变了才重建规则引擎(self):
+    def test_模式集合变了才重建自动切换(self):
         self.app_module.Ps5KbmApp._reload_mappings(self.app, modes_changed=True)
-        self.assertEqual(self.app._rules, "新规则引擎")
+        self.app._rebuild_auto_switch.assert_called_once()
+
+    def test_只改映射不重建自动切换(self):
+        self.app_module.Ps5KbmApp._reload_mappings(self.app)
+        self.app._rebuild_auto_switch.assert_not_called()
 
     def test_模式落回默认时同步覆盖层与日志(self):
         self.app._mapper.mode = "driving"

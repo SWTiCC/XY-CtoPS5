@@ -15,7 +15,7 @@ import os
 import sys
 from dataclasses import dataclass, field, fields
 
-from . import legacy_rules, rule_engine
+from . import legacy_rules, rule_engine, state_machine
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -217,7 +217,7 @@ class ModeConfig:
 
     label：界面上显示的名字（显示在透明窗口右上角）。
     三组映射在每个模式下都是完整的；没单独设置的模式用 default 的内容。
-    自动切换不在这里配：见 ``AppConfig.rules``（规则表，条件树 → 目标模式）。
+    自动切换不在这里配：见 ``AppConfig.state_machine``（状态 = 模式，转换 = 带条件的边）。
     """
 
     label: str = ""
@@ -253,10 +253,13 @@ class AppConfig:
     # 多模式映射：键是模式 id，至少包含 "default"
     modes: dict[str, ModeConfig] = field(default_factory=dict)
     current_mode: str = "default"
-    # 自动切换：规则跟按键预设绑在一起（一个游戏一套），auto_switch 只是总开关。
+    # 自动切换：状态机跟按键预设绑在一起（一个游戏一套），auto_switch 只是总开关。
     auto_switch: bool = True
-    rules: list[rule_engine.Rule] = field(default_factory=list)
-    # 新规则默认继承的去抖（秒）：进入要连续成立这么久，退出要连续成立这么久
+    # 状态 = 映射模式，转换 = 带条件的边（见 state_machine.py）
+    state_machine: state_machine.StateMachineSpec = field(
+        default_factory=state_machine.StateMachineSpec
+    )
+    # 新建转换默认继承的去抖（秒）：条件要连续成立这么久才转移
     auto_hold: float = rule_engine.DEFAULT_ENTER_HOLD_S
     auto_release: float = rule_engine.DEFAULT_LEAVE_DELAY_S
 
@@ -330,7 +333,7 @@ def preset_to_dict(name: str, cfg: AppConfig) -> dict:
         "auto_hold": cfg.auto_hold,
         "auto_release": cfg.auto_release,
         "auto_switch": cfg.auto_switch,
-        "rules": rule_engine.rules_to_dict(cfg.rules),
+        "state_machine": state_machine.machine_to_dict(cfg.state_machine),
         "keyboard_sticks": default_mode.keyboard_sticks,
         "keyboard_buttons": default_mode.keyboard_buttons,
         "mouse_buttons": default_mode.mouse_buttons,
@@ -383,7 +386,7 @@ def new_empty_config(preset_name: str, base: AppConfig | None = None) -> AppConf
         cfg.l2_depth = base.l2_depth
         cfg.mouse = copy.deepcopy(base.mouse)
         cfg.left_stick = copy.deepcopy(base.left_stick)
-        # 规则集是「用哪套自动切换」，属于玩法设置而不是键位：新预设默认沿用
+        # 自动切换的默认去抖属于玩法设置而不是键位：新预设沿用；转换本身从空开始
         cfg.auto_hold = base.auto_hold
         cfg.auto_release = base.auto_release
     return cfg
@@ -603,12 +606,18 @@ def build_config(raw: dict) -> AppConfig:
         10.0,
         rule_engine.DEFAULT_LEAVE_DELAY_S,
     )
-    # 规则跟按键预设绑在一起（一个游戏一套）：进进来解析，写盘时原样写回预设。
-    rules = rule_engine.parse_rules(raw.get("rules"), hold, release)
-    rules += legacy_rules.migrate_legacy_modes(raw_modes, hold, release, rules)
-    # 默认模式是「回退目标」：它靠退出条件回到这里，不能再被规则当成目标，否则
-    # 退出和进入会互相打架（刚切回默认又被切走）。
-    rules = [rule for rule in rules if rule.target != "default"]
+    # 自动切换的接线（状态机）跟按键预设绑在一起：一个游戏一套。
+    spec = state_machine.parse_machine(raw.get("state_machine"))
+    if spec is None:
+        # 旧格式（rules，每个模式配进入/退出条件）：读进来就地迁移成转换。
+        rules = rule_engine.parse_rules(raw.get("rules"), hold, release)
+        rules += legacy_rules.migrate_legacy_modes(raw_modes, hold, release, rules)
+        # 默认模式是「回退目标」：旧模型的规则不允许指向它，迁移时同样过滤
+        rules = [rule for rule in rules if rule.target != "default"]
+        spec = state_machine.derive_from_rules(
+            rules, initial="default", modes=set(modes)
+        )
+    spec = _filter_machine(spec, set(modes))
     # 启动时始终从 default 模式开始：运行时按切换键切到的模式只在本次运行
     # 内有效，避免下次启动还停在“驾驶”这种非默认模式上。
     current = "default"
@@ -634,9 +643,38 @@ def build_config(raw: dict) -> AppConfig:
         modes=modes,
         current_mode=current,
         auto_switch=bool(raw.get("auto_switch", True)),
-        rules=rules,
+        state_machine=spec,
         auto_hold=hold,
         auto_release=release,
+    )
+
+
+def _filter_machine(
+    spec: state_machine.StateMachineSpec, modes: set[str]
+) -> state_machine.StateMachineSpec:
+    """丢掉来源 / 目标已不存在的转换，并把初始状态拉回有效值。
+
+    模式被删过之后，配置里可能留着指向死状态的边；与其让引擎每帧丢掉，不如读入时清掉。
+    """
+    kept = [
+        transition
+        for transition in spec.transitions
+        if transition.target in modes
+        and (transition.source == state_machine.ANY_STATE or transition.source in modes)
+    ]
+    if len(kept) != len(spec.transitions):
+        _LOGGER.warning(
+            "自动切换：%d 条转换的目标 / 来源状态不存在，已忽略",
+            len(spec.transitions) - len(kept),
+        )
+    initial = spec.initial if spec.initial in modes else "default"
+    if initial not in modes:
+        initial = next(iter(sorted(modes)), spec.initial)
+    return state_machine.StateMachineSpec(
+        initial=initial,
+        min_dwell=spec.min_dwell,
+        dwell=dict(spec.dwell),
+        transitions=kept,
     )
 
 
@@ -757,14 +795,21 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> AppConfig:
 def _migrate_legacy_ruleset(cfg: AppConfig) -> None:
     """把上一版留下的 ``rulesets/<预设名>.json`` 搬进当前配置（一次性迁移）。
 
-    规则现在跟着按键预设走；这一步只在「预设里还没有规则、但存在同名老文件」时生效，
-    下次写盘后老文件就不会再被读。有 IO，所以放在 load_config 里而不是 build_config。
+    自动切换现在跟着按键预设走；这一步只在「预设里还没有转换、但存在同名老文件」时
+    生效，下次写盘后老文件就不会再被读。有 IO，所以放在 load_config 里而不是 build_config。
     """
-    if cfg.rules:
+    if cfg.state_machine.transitions:
         return
     migrated = load_legacy_ruleset(cfg.preset)
-    if migrated:
-        cfg.rules = [rule for rule in migrated if rule.target != "default"]
+    if not migrated:
+        return
+    rules = [rule for rule in migrated if rule.target != "default"]
+    cfg.state_machine = _filter_machine(
+        state_machine.derive_from_rules(
+            rules, initial="default", modes=set(cfg.modes)
+        ),
+        set(cfg.modes),
+    )
 
 
 def save_default_config(path: str = DEFAULT_CONFIG_PATH) -> None:
@@ -827,7 +872,7 @@ def config_to_dict(cfg: AppConfig) -> dict:
         "auto_hold": cfg.auto_hold,
         "auto_release": cfg.auto_release,
         "auto_switch": cfg.auto_switch,
-        "rules": rule_engine.rules_to_dict(cfg.rules),
+        "state_machine": state_machine.machine_to_dict(cfg.state_machine),
         "controller": {
             "mode": cfg.controller.mode,
             "gyro": {
